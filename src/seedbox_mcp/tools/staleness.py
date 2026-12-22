@@ -12,6 +12,7 @@ from seedbox_mcp.tools.common import (
     compact_queue_item,
     compact_series,
     safe_tool,
+    with_last_plays,
 )
 
 VALID_SORTS = {"staleness_desc", "size_desc", "title_asc"}
@@ -41,6 +42,7 @@ async def staleness_report(
         plex_items = []
         for section in sections:
             plex_items.extend(await _get_all_plex_items(services, section))
+        plex_items = with_last_plays(plex_items, await services.plex.last_plays())
 
         radarr_movies = _as_list(await services.radarr.get("/api/v3/movie"))
         sonarr_series = _as_list(await services.sonarr.get("/api/v3/series"))

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
+from seedbox_mcp.errors import UpstreamError
 from seedbox_mcp.runtime import Services
 from seedbox_mcp.tools.common import compact_tautulli_activity
 from seedbox_mcp.tools.plex import plex_now_playing, plex_overview
@@ -531,9 +534,13 @@ async def test_sonarr_delete_series_batch_passes_query_params(services: Services
 # Staleness sort + action-ID tests use a custom PlexClient so we can supply
 # items with controllable timestamps and types.
 class _StalenessPlex:
-    def __init__(self, items: list[dict]) -> None:
+    def __init__(self, items: list[dict], last_plays: dict[str, str] | None = None) -> None:
         self._items = items
+        self._last_plays = last_plays or {}
         self.offsets: list[int] = []
+
+    async def last_plays(self) -> dict[str, str]:
+        return self._last_plays
 
     async def get_sections(self) -> list[str]:
         return ["Movies", "TV Shows"]
@@ -593,6 +600,70 @@ async def test_staleness_report_attaches_radarr_id(services: Services) -> None:
     # Verbosity trim: directors / file_paths / duration_minutes excluded.
     assert "directors" not in by_title["Argo"]
     assert "file_paths" not in by_title["Argo"]
+
+
+@pytest.mark.asyncio
+async def test_plex_overview_offers_no_stale_titles_when_play_history_is_unreadable(services: Services) -> None:
+    async def unreadable() -> dict[str, str]:
+        raise UpstreamError("upstream_unreachable", "Plex play history could not be read.")
+
+    services.plex.last_plays = unreadable  # type: ignore[method-assign]
+    result = await plex_overview(services, include_activity=False, include_recently_added=False)
+    assert result["data"]["basic_staleness_candidates"] == []
+    assert result["warnings"] == ["plex staleness: Plex play history could not be read."]
+
+
+def _never_watched_by_the_owner(rating_key: str, title: str, kind: str = "movie") -> dict:
+    return {
+        "type": kind,
+        "title": title,
+        "year": 2012,
+        "section": "Movies" if kind == "movie" else "TV Shows",
+        "rating_key": rating_key,
+        "added_at": "2024-01-01T00:00:00+00:00",
+        "last_viewed_at": None,
+        "view_count": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_staleness_report_counts_plays_by_every_account(services: Services) -> None:
+    services.radarr.routes[("GET", "/api/v3/movie")] = []
+    services.sonarr.routes[("GET", "/api/v3/series")] = []
+    recent = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    items = [
+        _never_watched_by_the_owner("1", "Friend watched last week"),
+        _never_watched_by_the_owner("2", "Friend watched long ago"),
+        _never_watched_by_the_owner("3", "Nobody watched"),
+        {
+            **_never_watched_by_the_owner("4", "Owner long ago, friend last week"),
+            "last_viewed_at": "2024-02-01T00:00:00+00:00",
+        },
+    ]
+    last_plays = {"1": recent, "2": "2024-03-01T00:00:00+00:00", "4": recent}
+    object.__setattr__(services, "plex", _StalenessPlex(items, last_plays))
+    data = (await staleness_report(services, media_type="movies", older_than_days=120))["data"]
+    assert [item["title"] for item in data["added_long_ago_unwatched"]] == ["Nobody watched"]
+    assert [item["title"] for item in data["watched_long_ago"]] == ["Friend watched long ago"]
+
+
+@pytest.mark.asyncio
+async def test_staleness_report_unmanaged_list_shows_plays_by_every_account(services: Services) -> None:
+    services.radarr.routes[("GET", "/api/v3/movie")] = []
+    services.sonarr.routes[("GET", "/api/v3/series")] = []
+    played = "2026-03-01T00:00:00+00:00"
+    items = [_never_watched_by_the_owner("1", "Friend watched")]
+    object.__setattr__(services, "plex", _StalenessPlex(items, {"1": played}))
+    result = await staleness_report(services, media_type="movies", include_unwatched=False)
+    assert [item["last_viewed_at"] for item in result["data"]["plex_unmanaged"]] == [played]
+
+
+@pytest.mark.asyncio
+async def test_plex_overview_staleness_counts_plays_by_every_account(services: Services) -> None:
+    items = [_never_watched_by_the_owner("1", "Friend watched"), _never_watched_by_the_owner("2", "Nobody watched")]
+    object.__setattr__(services, "plex", _StalenessPlex(items, {"1": "2024-03-01T00:00:00+00:00"}))
+    result = await plex_overview(services, include_activity=False, include_recently_added=False)
+    assert [item["title"] for item in result["data"]["basic_staleness_candidates"]] == ["Nobody watched"]
 
 
 @pytest.mark.asyncio

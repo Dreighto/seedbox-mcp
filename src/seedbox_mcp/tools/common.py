@@ -159,6 +159,17 @@ def compact_plex_item(item: dict[str, Any], full: bool = False) -> dict[str, Any
     return {key: item.get(key) for key in _COMPACT_PLEX_FIELDS}
 
 
+def with_last_plays(items: list[dict[str, Any]], last_plays: dict[str, str]) -> list[dict[str, Any]]:
+    """Plex items with last_viewed_at moved up to the newest play by any account."""
+    return [
+        {
+            **item,
+            "last_viewed_at": max(item.get("last_viewed_at") or "", last_plays.get(item["rating_key"], "")) or None,
+        }
+        for item in items
+    ]
+
+
 # Top-level aggregates kept from Tautulli get_activity in overview contexts.
 _COMPACT_TAUTULLI_ACTIVITY_FIELDS = (
     "stream_count",

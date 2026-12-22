@@ -150,6 +150,31 @@ class PlexClient:
         items = section.search(maxresults=limit, container_start=offset, container_size=limit)
         return [self._summarize_item(item, section.title) for item in items]
 
+    async def last_plays(self) -> dict[str, str]:
+        """When anyone last played each item, by rating key (episodes count for their show).
+
+        A library item's viewCount and lastViewedAt cover only the token's own account.
+        The server's play history covers every account when the owner asks.
+        """
+        server = self._server()
+        try:
+            history = server.history()  # type: ignore[no-untyped-call]
+        except Exception as exc:
+            raise UpstreamError(
+                "upstream_unreachable",
+                "Plex play history could not be read.",
+                {"reason": exc.__class__.__name__},
+            ) from exc
+        last: dict[str, str] = {}
+        for play in history:
+            viewed_at = iso_datetime(play.viewedAt)
+            # History rows name the show by path only; a title deleted since has no key at all.
+            show_key = getattr(play, "grandparentKey", None)
+            for key in (play.ratingKey, show_key and show_key.rsplit("/", 1)[-1]):
+                if key and viewed_at:
+                    last[str(key)] = max(viewed_at, last.get(str(key), ""))
+        return last
+
     async def get_library_size(self, section_name: str) -> dict[str, Any]:
         section = self._section(section_name)
         total_bytes = 0
