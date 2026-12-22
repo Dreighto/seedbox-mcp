@@ -54,6 +54,29 @@ async def test_last_plays_covers_every_account_and_counts_episodes_for_their_sho
 
 
 @pytest.mark.asyncio
+async def test_last_plays_reads_a_long_history_in_few_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """plexapi reads 100 plays a request by default, which froze the server for a minute on 27,000."""
+
+    class LongHistory(_PlexHttp):
+        def get(self, url: str, headers: dict[str, str] | None = None, **_: Any) -> SimpleNamespace:
+            answer = super().get(url)
+            if self.history_urls:
+                start = int((headers or {})["X-Plex-Container-Start"])
+                size = int((headers or {})["X-Plex-Container-Size"])
+                rows = "".join(
+                    f'<Video historyKey="/h/{n}" key="/library/metadata/{n}" ratingKey="{n}" type="movie"'
+                    f' title="T" viewedAt="{1767225600 - n}" accountID="1" />'
+                    for n in range(start + 1, min(start + size, 12_000) + 1)
+                )
+                answer.text = f'<MediaContainer totalSize="12000">{rows}</MediaContainer>'
+            return answer
+
+    http = LongHistory()
+    assert len(await _client(monkeypatch, http).last_plays()) == 12_000
+    assert len(http.history_urls) <= 3
+
+
+@pytest.mark.asyncio
 async def test_last_plays_failure_is_an_upstream_error(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(MediaMcpError):
         await _client(monkeypatch, _PlexHttp(history_status=500)).last_plays()
