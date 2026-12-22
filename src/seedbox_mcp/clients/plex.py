@@ -158,7 +158,10 @@ class PlexClient:
         """
         server = self._server()
         try:
-            history = server.history()  # type: ignore[no-untyped-call]
+            # server.history() reads 100 plays a request, and every other call waits meanwhile.
+            history = server.fetchItems(  # type: ignore[no-untyped-call]
+                "/status/sessions/history/all?sort=viewedAt:desc", container_size=5000
+            )
         except Exception as exc:
             raise UpstreamError(
                 "upstream_unreachable",
