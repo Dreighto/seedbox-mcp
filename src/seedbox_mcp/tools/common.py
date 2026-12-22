@@ -229,8 +229,8 @@ def is_exact_title_year_match(
     """Return (safe_for_action, match_type) for a search candidate.
 
     safe_for_action is True only for exact_title_year, or exact_title when
-    the query did not supply a year (so the agent cannot accidentally pick
-    the wrong-year duplicate). Anything else is "fuzzy".
+    the query did not supply a year. Anything else is "fuzzy". This sees one
+    candidate at a time, so callers must still rule out same-title siblings.
     """
     if not query or not title:
         return False, "fuzzy"
