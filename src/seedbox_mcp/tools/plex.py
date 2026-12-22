@@ -10,6 +10,7 @@ from seedbox_mcp.tools.common import (
     compact_tautulli_activity,
     partial_call,
     safe_tool,
+    with_last_plays,
 )
 
 
@@ -121,7 +122,10 @@ async def plex_overview(
 
         if include_staleness:
             stale: list[dict[str, Any]] = []
-            for name in sections:
+            last_plays, warning = await partial_call(services.plex.last_plays)
+            if warning:
+                warnings.append(f"plex staleness: {warning}")
+            for name in sections if last_plays is not None else []:
 
                 async def get_items(name: str = name) -> list[dict[str, Any]]:
                     return await services.plex.get_basic_library_items(name, bounded)
@@ -132,7 +136,7 @@ async def plex_overview(
                     continue
                 stale.extend(
                     compact_plex_item(item)
-                    for item in items or []
+                    for item in with_last_plays(items or [], last_plays or {})
                     if not item.get("last_viewed_at") and not item.get("view_count")
                 )
             data["basic_staleness_candidates"] = stale[:bounded]

@@ -584,6 +584,8 @@ def create_mcp(services: Services) -> FastMCP:
         Buckets (include_unwatched=true):
           added_long_ago_unwatched: zero views, never viewed, added before older_than_days.
           watched_long_ago: last viewed before older_than_days, regardless of add date.
+        last_viewed_at is the newest play by any Plex account; view_count is the
+        server owner's plays only.
 
         Each item carries radarr_id/sonarr_id (joined by title+year) and match_status;
         match_status="unmanaged" means delete via Plex only, not Radarr/Sonarr.
