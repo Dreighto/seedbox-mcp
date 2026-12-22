@@ -303,8 +303,9 @@ def create_mcp(services: Services) -> FastMCP:
         Run media_search first and take tmdb_id from a result.
 
         confirm: false (default) is a dry run — it returns a would_add preview and performs
-          no upstream call. Check would_add.title and would_add.year match the intended movie,
-          then call again with confirm=true to actually add it.
+          no upstream call. would_add.title and would_add.year are what tmdb_id resolves to,
+          whatever title and year you pass. Check they match the intended movie, then call
+          again with confirm=true to actually add it.
 
         minimum_availability values: announced, inCinemas, released, tba.
         """
@@ -357,8 +358,9 @@ def create_mcp(services: Services) -> FastMCP:
         Run media_search first and take tvdb_id from a result.
 
         confirm: false (default) is a dry run — it returns a would_add preview and performs
-          no upstream call. Check the preview title/year match the intended series, then call
-          again with confirm=true to actually add it.
+          no upstream call. would_add.title and would_add.year are what tvdb_id resolves to,
+          whatever title you pass. Check they match the intended series, then call again with
+          confirm=true to actually add it.
 
         monitor values: all, future, missing, existing, pilot, firstSeason, latestSeason, none.
         Use firstSeason to monitor only S1, latestSeason for the newest season only.

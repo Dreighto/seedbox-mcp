@@ -81,8 +81,8 @@ async def radarr_add_movie(
         }
         preview = {
             "tmdb_id": tmdb_id,
-            "title": title or lookup.get("title"),
-            "year": year or lookup.get("year"),
+            "title": lookup.get("title"),
+            "year": lookup.get("year"),
             "root_folder": payload["rootFolderPath"],
             "quality_profile_id": payload["qualityProfileId"],
             "minimum_availability": payload["minimumAvailability"],

@@ -77,6 +77,14 @@ async def test_radarr_add_dry_run_does_not_post(services: Services) -> None:
 
 
 @pytest.mark.asyncio
+async def test_radarr_add_preview_shows_what_the_id_resolves_to(services: Services) -> None:
+    services.radarr.routes[("GET", "/api/v3/movie")] = []
+    result = await radarr_add_movie(services, tmdb_id=1538, title="Heat", year=1995, confirm=False)
+    would_add = result["data"]["would_add"]
+    assert (would_add["title"], would_add["year"]) == ("Collateral", 2004)
+
+
+@pytest.mark.asyncio
 async def test_radarr_add_duplicate_returns_existing(services: Services) -> None:
     result = await radarr_add_movie(services, tmdb_id=949, confirm=True)
     assert result["data"]["action"] == "already_exists"
@@ -97,6 +105,14 @@ async def test_sonarr_add_dry_run_does_not_post(services: Services) -> None:
     assert result["ok"] is True
     assert result["data"]["dry_run"] is True
     assert services.sonarr.posts == []
+
+
+@pytest.mark.asyncio
+async def test_sonarr_add_preview_shows_what_the_id_resolves_to(services: Services) -> None:
+    services.sonarr.routes[("GET", "/api/v3/series")] = []
+    result = await sonarr_add_series(services, tvdb_id=79126, title="The Shield", confirm=False)
+    would_add = result["data"]["would_add"]
+    assert (would_add["title"], would_add["year"]) == ("The Wire", 2002)
 
 
 @pytest.mark.asyncio
