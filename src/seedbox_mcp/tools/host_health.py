@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import shlex
+from itertools import zip_longest
 from typing import Any
 
 from seedbox_mcp.runtime import Services
@@ -178,6 +179,11 @@ def _summarize_device(report: dict[str, Any]) -> dict[str, Any]:
         table = ((report.get("ata_smart_attributes") or {}).get("table")) or []
         verdict, reasons = _judge_ata(table)
         temp = (report.get("temperature") or {}).get("current")
+        # SAS disks never have an attribute table; on any other disk a missing one means
+        # the counters could not be read, even when the disk passes its own check.
+        is_sas = (report.get("device") or {}).get("protocol") == "SCSI"
+        if not table and (smart_passed is None or not is_sas):
+            verdict, reasons = "unknown", ["SMART data could not be read"]
     # smartctl's own FAILED always wins, whatever the attribute math said.
     if smart_passed is False:
         verdict = "replace_now"
@@ -202,27 +208,26 @@ async def nas_disk_health(services: Services) -> dict[str, Any]:
         if not devices:
             return ToolResponse.failure("no_devices", "smartctl found no disks on the NAS.")
         loop = "; ".join(f"echo '===DEV==='; sudo -n smartctl -i -H -A -j {d}" for d in devices)
-        rc, out, err = await _run_on_nas(services, loop, timeout=60.0)
+        # The exit code says nothing about whether a disk was read: smartctl also
+        # exits non-zero for errors a healthy disk logged long ago.
+        _rc, out, _err = await _run_on_nas(services, loop, timeout=60.0)
         disks = []
-        for chunk in out.split("===DEV===")[1:]:
+        for device, chunk in zip_longest(devices, out.split("===DEV===")[1:], fillvalue=""):
             try:
-                disks.append(_summarize_device(json.loads(chunk)))
+                report = json.loads(chunk)
             except json.JSONDecodeError:
-                logger.warning("unparseable smartctl output chunk (%d chars)", len(chunk))
-        worst = "ok"
-        for d in disks:
-            if d["verdict"] == "replace_now":
-                worst = "replace_now"
-                break
-            if d["verdict"] == "watch":
-                worst = "watch"
+                logger.warning("unparseable smartctl output for %s (%d chars)", device, len(chunk))
+                report = {}
+            disks.append(_summarize_device({"device": {"name": device}, **report}))
+        verdicts = {d["verdict"] for d in disks}
+        worst = next(v for v in ("replace_now", "unknown", "watch", "ok") if v in verdicts)
         return ToolResponse.success(
             {
                 "overall": worst,
                 "disks": disks,
                 "note": "Verdicts are computed from Backblaze-style attribute thresholds in code, "
                 "not judgment. ~23% of failing drives show no SMART warning at all, so 'ok' means "
-                "'no known indicator', not a guarantee.",
+                "'no known indicator', not a guarantee. 'unknown' means the disk could not be read.",
             }
         )
 
