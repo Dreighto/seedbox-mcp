@@ -115,7 +115,8 @@ async def sonarr_add_series(
             payload["languageProfileId"] = services.settings.sonarr_default_language_profile_id
         preview = {
             "tvdb_id": tvdb_id,
-            "title": title or selected.get("title"),
+            "title": selected.get("title"),
+            "year": selected.get("year"),
             "root_folder": payload["rootFolderPath"],
             "quality_profile_id": payload["qualityProfileId"],
             "series_type": payload["seriesType"],
