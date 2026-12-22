@@ -65,7 +65,9 @@ async def media_search(
                 await _plex_existing(
                     services,
                     query,
-                    bounded,
+                    # A title search is cut to the caller's limit only after the
+                    # ambiguity check, or the limit could hide a same-title item.
+                    500 if query else bounded,
                     director=director,
                     actor=actor,
                     genre=genre,
@@ -75,6 +77,7 @@ async def media_search(
                     include_directors=include_directors,
                 )
             )
+        _flag_ambiguous(candidates)
         candidates.sort(key=lambda item: item["confidence"], reverse=True)
         return ToolResponse.success({"query": query, "candidates": candidates[:bounded]}, warnings)
 
@@ -118,6 +121,21 @@ async def _radarr_existing(
             }
         )
     return results
+
+
+def _flag_ambiguous(candidates: list[dict[str, Any]]) -> None:
+    """Mark matches unsafe when the title (and year, if given) fits more than one library item.
+
+    Plex lists what Radarr and Sonarr manage a second time, so a Plex match of the same
+    kind and year is the same item, not another one.
+    """
+    matches = [item for item in candidates if item["safe_for_action"]]
+    managed = [item for item in matches if item["source"] != "plex"]
+    distinct = {(item.get("plex_type", item["kind"]), item["year"]) for item in matches}
+    if len(managed) > 1 or len(distinct) > 1:
+        for item in matches:
+            item["safe_for_action"] = False
+            item["match_type"] = "ambiguous_title"
 
 
 async def _radarr_lookup(services: Services, query: str, year: int | None = None) -> list[dict[str, Any]]:
@@ -238,6 +256,7 @@ async def _plex_existing(
             candidate: dict[str, Any] = {
                 "kind": "plex_item",
                 "source": "plex",
+                "plex_type": "series" if item.get("type") == "show" else "movie",
                 "title": item.get("title"),
                 "year": item.get("year"),
                 "exists": True,

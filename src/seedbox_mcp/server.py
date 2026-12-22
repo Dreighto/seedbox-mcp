@@ -267,7 +267,9 @@ def create_mcp(services: Services) -> FastMCP:
 
         Each candidate has match_type and safe_for_action. Only act automatically
         when safe_for_action is true (exact title, plus year if supplied); otherwise
-        present candidates and ask before any destructive call.
+        present candidates and ask before any destructive call. match_type
+        "ambiguous_title" means several library items fit: ask which one, then
+        search again with its year, or with types to pick the film or the series.
         """
         return await media_search(
             services,

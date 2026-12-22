@@ -903,6 +903,80 @@ async def test_media_search_safe_for_action_year_mismatch_not_safe(services: Ser
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind,source", [("movie", "radarr"), ("series", "sonarr"), ("plex", "plex")])
+async def test_media_search_same_title_from_two_years_is_not_safe_until_a_year_is_given(
+    services: Services, kind: str, source: str
+) -> None:
+    two = [{"id": 1, "title": "Dune", "year": 1984}, {"id": 2, "title": "Dune", "year": 2021}]
+    services.radarr.routes[("GET", "/api/v3/movie")] = two
+    services.sonarr.routes[("GET", "/api/v3/series")] = two
+
+    async def plex_search(section, query=None, limit=10, plex_filters=None):  # type: ignore[no-untyped-def]
+        year = (plex_filters or {}).get("year=")
+        return [item for item in two if section == "Movies" and year in (None, item["year"])]
+
+    services.plex.search = plex_search  # type: ignore[method-assign]
+
+    async def search(year: int | None) -> list[tuple[int, bool, str]]:
+        result = await media_search(services, "Dune", types=[kind], include_external_lookup=False, year=year)
+        return [
+            (c["year"], c["safe_for_action"], c["match_type"])
+            for c in result["data"]["candidates"]
+            if c["source"] == source
+        ]
+
+    assert await search(None) == [(1984, False, "ambiguous_title"), (2021, False, "ambiguous_title")]
+    assert await search(2021) == [(2021, True, "exact_title_year")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_radarr,limit", [([1984], 10), ([], 1)], ids=["split_across_sources", "small_limit"])
+async def test_media_search_sees_a_same_title_item_that_only_plex_has(
+    services: Services, in_radarr: list[int], limit: int
+) -> None:
+    services.radarr.routes[("GET", "/api/v3/movie")] = [{"id": 1, "title": "Dune", "year": y} for y in in_radarr]
+    in_plex = [2021] if in_radarr else [1984, 2021]
+
+    async def plex_search(section, query=None, limit=10, plex_filters=None):  # type: ignore[no-untyped-def]
+        return [{"title": "Dune", "year": y} for y in in_plex if section == "Movies"][:limit]
+
+    services.plex.search = plex_search  # type: ignore[method-assign]
+    result = await media_search(services, "Dune", types=["movie", "plex"], include_external_lookup=False, limit=limit)
+    assert {c["match_type"] for c in result["data"]["candidates"]} == {"ambiguous_title"}
+    assert not any(c["safe_for_action"] for c in result["data"]["candidates"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("year", [None, 2021])
+@pytest.mark.parametrize("movies,series", [(2, 0), (1, 1)], ids=["two_films", "film_and_series"])
+async def test_media_search_same_title_and_year_is_not_safe(
+    services: Services, movies: int, series: int, year: int | None
+) -> None:
+    dunes = [{"id": i, "title": "Dune", "year": 2021} for i in range(2)]
+    services.radarr.routes[("GET", "/api/v3/movie")] = dunes[:movies]
+    services.sonarr.routes[("GET", "/api/v3/series")] = dunes[:series]
+    result = await media_search(services, "Dune", types=["movie", "series"], include_external_lookup=False, year=year)
+    assert [c["safe_for_action"] for c in result["data"]["candidates"]] == [False, False]
+
+
+@pytest.mark.asyncio
+async def test_media_search_film_in_radarr_and_same_year_series_in_plex_is_not_safe(services: Services) -> None:
+    async def plex_search(section, query=None, limit=10, plex_filters=None):  # type: ignore[no-untyped-def]
+        return [{"title": "Heat", "year": 1995, "type": "show"}] if section == "TV Shows" else []
+
+    services.plex.search = plex_search  # type: ignore[method-assign]
+    result = await media_search(services, "Heat", types=["movie", "plex"], include_external_lookup=False)
+    assert [c["safe_for_action"] for c in result["data"]["candidates"]] == [False, False]
+
+
+@pytest.mark.asyncio
+async def test_media_search_same_film_in_radarr_and_plex_stays_safe(services: Services) -> None:
+    result = await media_search(services, "Heat", types=["movie", "plex"], include_external_lookup=False)
+    assert {c["source"] for c in result["data"]["candidates"]} == {"radarr", "plex"}
+    assert all(c["safe_for_action"] for c in result["data"]["candidates"])
+
+
+@pytest.mark.asyncio
 async def test_media_search_lookup_candidates_never_safe(services: Services) -> None:
     result = await media_search(services, "Heat", year=1995, limit=10)
     for candidate in result["data"]["candidates"]:
