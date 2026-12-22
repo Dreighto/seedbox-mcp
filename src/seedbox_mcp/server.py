@@ -1055,8 +1055,10 @@ def create_mcp(services: Services) -> FastMCP:
         """Physical disk health for every drive on the NAS via SMART. Each
         disk gets a verdict computed in code from Backblaze failure-rate
         thresholds: 'ok', 'watch', or 'replace_now', with the exact
-        attribute values as reasons. Report the verdicts and reasons as
-        given — never soften a 'replace_now' or upgrade an 'ok'."""
+        attribute values as reasons. 'unknown' means the disk could not be
+        read, which can itself be a sign of failure: report it, never as
+        healthy. Report the verdicts and reasons as given, and never soften a
+        'replace_now' or upgrade an 'ok'."""
         return await nas_disk_health(services)
 
     async def nas_service_status_tool(name: str | None = None) -> dict[str, Any]:
