@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -9,14 +10,13 @@ from typing import Any
 from seedbox_mcp.schemas import ToolResponse
 from seedbox_mcp.tools.common import safe_tool
 
-# Backup units this tool is allowed to inspect via read-only `systemctl show`.
+# Backup units this tool is allowed to inspect via read-only `systemctl --user show`.
 # Cadence is informational only — used to decide when a unit counts as stale.
 # This is a HEALTH CHECK, not a trigger: nothing here starts/stops/restarts
-# anything, so it needs no privilege beyond reading systemd unit state.
+# anything, so it needs no privilege beyond reading user systemd unit state.
 RESTIC_UNITS: dict[str, dict[str, Any]] = {
-    "local_daily": {"unit": "room-restic-backup.service", "stale_after_hours": 30},
-    "nas_offsite": {"unit": "room-restic-nas-copy.service", "stale_after_hours": 30},
-    "ssd_emergency": {"unit": "room-restic-ssd-copy.service", "stale_after_hours": 192},
+    "ssd_nightly": {"unit": "room-backup-ssd.service", "stale_after_hours": 30},
+    "nas_copy": {"unit": "room-backup-nas-copy.service", "stale_after_hours": 30},
 }
 
 # Directories this tool may inventory, by label. Root-confined to this exact
@@ -30,6 +30,18 @@ WATCHED_DIRS: dict[str, Path] = {
 }
 
 
+def _unreadable_backup(unit: str, stale_after: int, error: str) -> dict[str, Any]:
+    return {
+        "unit": unit,
+        "status": "unknown",
+        "last_result": "unknown",
+        "last_exit_at": None,
+        "hours_since_last_run": None,
+        "stale_after_hours": stale_after,
+        "error": error,
+    }
+
+
 async def nas_backup_health() -> dict[str, Any]:
     async def run() -> dict[str, Any]:
         results: dict[str, Any] = {}
@@ -37,9 +49,25 @@ async def nas_backup_health() -> dict[str, Any]:
         for label, spec in RESTIC_UNITS.items():
             unit = spec["unit"]
             stale_after = spec["stale_after_hours"]
-            props = await _systemctl_show(
-                unit, ["ActiveState", "Result", "ExecMainStatus", "ExecMainExitTimestamp"]
+            props, read_error = await _systemctl_show(
+                unit,
+                ["LoadState", "ActiveState", "Result", "ExecMainStatus", "ExecMainExitTimestamp"],
             )
+            if props is None:
+                results[label] = _unreadable_backup(unit, stale_after, read_error or "could not read unit state")
+                continue
+
+            load_state = props.get("LoadState")
+            active_state = props.get("ActiveState")
+            if load_state != "loaded" or not active_state:
+                detail = (
+                    f"unit not loaded (LoadState={load_state or 'missing'})"
+                    if load_state != "loaded"
+                    else "missing ActiveState"
+                )
+                results[label] = _unreadable_backup(unit, stale_after, detail)
+                continue
+
             exit_ts = _parse_systemd_timestamp(props.get("ExecMainExitTimestamp"))
             result = props.get("Result") or "unknown"
             # ExecMainExitTimestamp is volatile runtime state: systemd does not
@@ -48,9 +76,19 @@ async def nas_backup_health() -> dict[str, Any]:
             # fine before. Fall back to the persistent journal (survives reboots)
             # before concluding the backup has genuinely never run.
             if exit_ts is None:
-                exit_ts, result = await _last_run_from_journal(unit) or (None, result)
+                journal = await _last_run_from_journal(unit)
+                if journal is not None:
+                    exit_ts, journal_result = journal
+                    if active_state != "failed" or result in ("", "success", "unknown"):
+                        result = journal_result
+                elif active_state != "failed":
+                    result = "unknown"
             hours_since = (now - exit_ts).total_seconds() / 3600 if exit_ts else None
-            if exit_ts is None:
+            if active_state == "activating":
+                status = "running"
+            elif active_state == "failed":
+                status = "failed"
+            elif exit_ts is None:
                 status = "never_run"
             elif result != "success":
                 status = "failed"
@@ -66,7 +104,7 @@ async def nas_backup_health() -> dict[str, Any]:
                 "hours_since_last_run": round(hours_since, 1) if hours_since is not None else None,
                 "stale_after_hours": stale_after,
             }
-        overall_ok = all(r["status"] == "ok" for r in results.values())
+        overall_ok = all(r["status"] in ("ok", "running") for r in results.values())
         return ToolResponse.success({"overall_ok": overall_ok, "backups": results})
 
     return await safe_tool(run)
@@ -117,25 +155,44 @@ async def _inventory_one(path: Path) -> dict[str, Any]:
     }
 
 
-async def _systemctl_show(unit: str, properties: list[str]) -> dict[str, str]:
+def _user_systemd_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if not env.get("XDG_RUNTIME_DIR"):
+        # System services running under a non-root User= inherit no session
+        # environment, so `systemctl --user` cannot find the user bus without
+        # XDG_RUNTIME_DIR pointing at /run/user/<uid>.
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    return env
+
+
+async def _systemctl_show(unit: str, properties: list[str]) -> tuple[dict[str, str] | None, str | None]:
     try:
         proc = await asyncio.create_subprocess_exec(
             "systemctl",
+            "--user",
             "show",
             unit,
             f"--property={','.join(properties)}",
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            env=_user_systemd_env(),
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
     except TimeoutError:
-        return {}
+        return None, "systemctl timed out"
+    except OSError as exc:
+        return None, f"systemctl could not run: {exc}"
+    if proc.returncode != 0:
+        detail = stderr.decode(errors="replace").strip() or f"exit code {proc.returncode}"
+        return None, f"systemctl failed: {detail}"
     result: dict[str, str] = {}
-    for line in stdout.decode().splitlines():
+    for line in stdout.decode(errors="replace").splitlines():
         if "=" in line:
             key, _, value = line.partition("=")
             result[key] = value
-    return result
+    if not result:
+        return None, "systemctl returned no properties"
+    return result, None
 
 
 # systemd's "Finished <unit>" catalog message. Stable across systemd versions;
@@ -148,8 +205,10 @@ async def _last_run_from_journal(unit: str) -> tuple[datetime, str] | None:
     try:
         proc = await asyncio.create_subprocess_exec(
             "journalctl",
-            f"--unit={unit}",
-            f"--identifier=systemd",
+            "--user",
+            "-u",
+            unit,
+            "--identifier=systemd",
             "-o",
             "json",
             "--no-pager",
@@ -157,13 +216,16 @@ async def _last_run_from_journal(unit: str) -> tuple[datetime, str] | None:
             "50",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=_user_systemd_env(),
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
-    except TimeoutError:
+    except (TimeoutError, OSError):
+        return None
+    if proc.returncode != 0:
         return None
 
     last: tuple[datetime, str] | None = None
-    for line in stdout.decode().splitlines():
+    for line in stdout.decode(errors="replace").splitlines():
         try:
             entry = json.loads(line)
         except ValueError:
