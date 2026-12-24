@@ -9,7 +9,12 @@ from typing import Any
 import pytest
 
 from seedbox_mcp.tools import nas_storage
-from seedbox_mcp.tools.nas_storage import _JOB_FINISHED_MESSAGE_ID, RESTIC_UNITS, nas_backup_health
+from seedbox_mcp.tools.nas_storage import (
+    _JOB_FAILED_MESSAGE_ID,
+    _JOB_FINISHED_MESSAGE_ID,
+    RESTIC_UNITS,
+    nas_backup_health,
+)
 
 
 class _FakeProc:
@@ -31,12 +36,24 @@ def _props_stdout(**props: str) -> bytes:
     return ("\n".join(f"{k}={v}" for k, v in props.items()) + "\n").encode()
 
 
-def _journal_finished(hours_ago: float, job_result: str = "done") -> bytes:
+def _journal_finished(hours_ago: float, unit: str = "room-backup-nas-copy.service") -> bytes:
     ts = datetime.now(UTC) - timedelta(hours=hours_ago)
     entry = {
         "MESSAGE_ID": _JOB_FINISHED_MESSAGE_ID,
         "__REALTIME_TIMESTAMP": str(int(ts.timestamp() * 1_000_000)),
-        "JOB_RESULT": job_result,
+        "JOB_RESULT": "done",
+        "MESSAGE": f"Finished {unit} - Nightly backup.",
+    }
+    return (json.dumps(entry) + "\n").encode()
+
+
+def _journal_failed(hours_ago: float, unit: str = "room-backup-nas-copy.service") -> bytes:
+    ts = datetime.now(UTC) - timedelta(hours=hours_ago)
+    entry = {
+        "MESSAGE_ID": _JOB_FAILED_MESSAGE_ID,
+        "__REALTIME_TIMESTAMP": str(int(ts.timestamp() * 1_000_000)),
+        "JOB_RESULT": "failed",
+        "MESSAGE": f"Failed to start {unit} - Nightly backup.",
     }
     return (json.dumps(entry) + "\n").encode()
 
@@ -132,8 +149,8 @@ async def test_journal_fallback_after_reboot_uses_user_journal_with_xdg_runtime_
             "room-backup-nas-copy.service": _FakeProc(0, empty_exit),
         },
         {
-            "room-backup-ssd.service": _FakeProc(0, _journal_finished(3.0, "done")),
-            "room-backup-nas-copy.service": _FakeProc(0, _journal_finished(2.0, "done")),
+            "room-backup-ssd.service": _FakeProc(0, _journal_finished(3.0, "room-backup-ssd.service")),
+            "room-backup-nas-copy.service": _FakeProc(0, _journal_finished(2.0, "room-backup-nas-copy.service")),
         },
     )
 
@@ -146,8 +163,78 @@ async def test_journal_fallback_after_reboot_uses_user_journal_with_xdg_runtime_
     assert len(journal_calls) == 2
     for cmd, env in journal_calls:
         assert cmd[:3] == ("journalctl", "--user", "-u")
+        assert f"MESSAGE_ID={_JOB_FINISHED_MESSAGE_ID}" in cmd
+        assert f"MESSAGE_ID={_JOB_FAILED_MESSAGE_ID}" in cmd
         assert env is not None
         assert env["XDG_RUNTIME_DIR"] == "/run/user/1234"
+
+
+@pytest.mark.asyncio
+async def test_journal_fallback_reports_failed_when_failure_is_newer_than_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_exit = _props_stdout(
+        LoadState="loaded",
+        ActiveState="inactive",
+        Result="success",
+        ExecMainStatus="0",
+        ExecMainExitTimestamp="",
+    )
+    _stub_subprocess(
+        monkeypatch,
+        {
+            "room-backup-ssd.service": _FakeProc(0, empty_exit),
+            "room-backup-nas-copy.service": _FakeProc(0, empty_exit),
+        },
+        {
+            "room-backup-ssd.service": _FakeProc(0, _journal_finished(3.0, "room-backup-ssd.service")),
+            "room-backup-nas-copy.service": _FakeProc(
+                0,
+                _journal_finished(4.0, "room-backup-nas-copy.service")
+                + _journal_failed(1.0, "room-backup-nas-copy.service"),
+            ),
+        },
+    )
+
+    resp = await nas_backup_health()
+    assert resp["data"]["overall_ok"] is False
+    assert resp["data"]["backups"]["ssd_nightly"]["status"] == "ok"
+    assert resp["data"]["backups"]["nas_copy"]["status"] == "failed"
+    assert resp["data"]["backups"]["nas_copy"]["last_result"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_journal_fallback_reports_ok_when_success_is_newer_than_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_exit = _props_stdout(
+        LoadState="loaded",
+        ActiveState="inactive",
+        Result="success",
+        ExecMainStatus="0",
+        ExecMainExitTimestamp="",
+    )
+    _stub_subprocess(
+        monkeypatch,
+        {
+            "room-backup-ssd.service": _FakeProc(0, empty_exit),
+            "room-backup-nas-copy.service": _FakeProc(0, empty_exit),
+        },
+        {
+            "room-backup-ssd.service": _FakeProc(0, _journal_finished(3.0, "room-backup-ssd.service")),
+            "room-backup-nas-copy.service": _FakeProc(
+                0,
+                _journal_failed(2.0, "room-backup-nas-copy.service")
+                + _journal_finished(1.0, "room-backup-nas-copy.service"),
+            ),
+        },
+    )
+
+    resp = await nas_backup_health()
+    assert resp["data"]["overall_ok"] is True
+    assert resp["data"]["backups"]["ssd_nightly"]["status"] == "ok"
+    assert resp["data"]["backups"]["nas_copy"]["status"] == "ok"
+    assert resp["data"]["backups"]["nas_copy"]["last_result"] == "success"
 
 
 @pytest.mark.asyncio
@@ -169,8 +256,8 @@ async def test_unreadable_unit_is_unknown_not_ok_even_with_recent_journal(
             "room-backup-nas-copy.service": _FakeProc(0, not_found),
         },
         {
-            "room-backup-ssd.service": _FakeProc(0, _journal_finished(1.0, "done")),
-            "room-backup-nas-copy.service": _FakeProc(0, _journal_finished(1.0, "done")),
+            "room-backup-ssd.service": _FakeProc(0, _journal_finished(1.0, "room-backup-ssd.service")),
+            "room-backup-nas-copy.service": _FakeProc(0, _journal_finished(1.0, "room-backup-nas-copy.service")),
         },
     )
 
@@ -209,7 +296,7 @@ async def test_timeout_or_empty_systemctl_output_is_unknown(
     [
         ("success", "", b""),
         ("exit-code", _systemd_ts(24.0), b""),
-        ("success", "", _journal_finished(24.0, "failed")),
+        ("success", "", _journal_failed(24.0, "room-backup-nas-copy.service")),
     ],
     ids=["first_run_in_progress", "prior_run_failed_in_systemd", "prior_run_failed_in_journal"],
 )
@@ -307,7 +394,7 @@ async def test_failed_active_state_without_exit_timestamp_stays_failed(
             "room-backup-nas-copy.service": _FakeProc(0, failed_no_exit),
         },
         {
-            "room-backup-nas-copy.service": _FakeProc(0, _journal_finished(2.0, "done")),
+            "room-backup-nas-copy.service": _FakeProc(0, _journal_finished(2.0, "room-backup-nas-copy.service")),
         },
     )
 

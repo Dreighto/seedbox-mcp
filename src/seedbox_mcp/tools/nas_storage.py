@@ -195,10 +195,12 @@ async def _systemctl_show(unit: str, properties: list[str]) -> tuple[dict[str, s
     return result, None
 
 
-# systemd's "Finished <unit>" catalog message. Stable across systemd versions;
-# carries JOB_RESULT (done|failed|...) and is written to the persistent journal,
-# unlike the unit's own ExecMainExitTimestamp runtime property.
+# systemd catalog message IDs for unit start completion: "Finished <unit>"
+# (success) and "Failed to start <unit>" (failure). Both carry JOB_RESULT and
+# live in the persistent journal, unlike ExecMainExitTimestamp.
 _JOB_FINISHED_MESSAGE_ID = "39f53479d3a045ac8e11786248231fbf"
+_JOB_FAILED_MESSAGE_ID = "be02cf6855d2428ba40df7e9d022f03d"
+_JOB_RESULT_MESSAGE_IDS = frozenset({_JOB_FINISHED_MESSAGE_ID, _JOB_FAILED_MESSAGE_ID})
 
 
 async def _last_run_from_journal(unit: str) -> tuple[datetime, str] | None:
@@ -209,11 +211,13 @@ async def _last_run_from_journal(unit: str) -> tuple[datetime, str] | None:
             "-u",
             unit,
             "--identifier=systemd",
+            f"MESSAGE_ID={_JOB_FINISHED_MESSAGE_ID}",
+            f"MESSAGE_ID={_JOB_FAILED_MESSAGE_ID}",
             "-o",
             "json",
             "--no-pager",
             "-n",
-            "50",
+            "10",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             env=_user_systemd_env(),
@@ -230,15 +234,20 @@ async def _last_run_from_journal(unit: str) -> tuple[datetime, str] | None:
             entry = json.loads(line)
         except ValueError:
             continue
-        if entry.get("MESSAGE_ID") != _JOB_FINISHED_MESSAGE_ID:
+        message_id = entry.get("MESSAGE_ID")
+        if message_id not in _JOB_RESULT_MESSAGE_IDS:
             continue
         realtime = entry.get("__REALTIME_TIMESTAMP")
         if realtime is None:
             continue
         ts = datetime.fromtimestamp(int(realtime) / 1_000_000, tz=UTC)
-        job_result = entry.get("JOB_RESULT") or "unknown"
-        result = "success" if job_result == "done" else job_result
-        last = (ts, result)
+        job_result = entry.get("JOB_RESULT")
+        if message_id == _JOB_FAILED_MESSAGE_ID:
+            result = job_result if job_result and job_result != "done" else "failed"
+        else:
+            result = "success" if job_result == "done" else (job_result or "unknown")
+        if last is None or ts >= last[0]:
+            last = (ts, result)
     return last
 
 
