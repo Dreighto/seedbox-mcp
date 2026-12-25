@@ -649,14 +649,14 @@ def create_mcp(services: Services) -> FastMCP:
         return await tautulli_user_stats(services, user_id, grouping)
 
     async def nas_backup_health_tool(nocache: bool = True, limit: int | None = None) -> dict[str, Any]:
-        """Checks the restic backup jobs (local daily, NAS offsite, SSD emergency)
-        via read-only systemd status — does not start/stop/restart anything.
+        """Checks the two nightly backup jobs (SSD nightly and NAS copy) via
+        read-only user systemd status — does not start/stop/restart anything.
 
-        Each entry reports status: ok, stale, failed, or never_run, plus
-        hours_since_last_run. Use this to answer "are my backups actually
-        running" instead of assuming a quiet timer means a healthy backup.
-        nocache/limit are accepted but have no effect — there are always
-        exactly 3 backup jobs, always checked live."""
+        Each entry reports status: ok, running, stale, failed, never_run, or
+        unknown, plus hours_since_last_run. Use this to answer "are my backups
+        actually running" instead of assuming a quiet timer means a healthy
+        backup. nocache/limit are accepted but have no effect — there are
+        always exactly 2 backup jobs, always checked live."""
         return await nas_backup_health()
 
     async def nas_storage_inventory_tool(labels: list[str] | None = None) -> dict[str, Any]:
